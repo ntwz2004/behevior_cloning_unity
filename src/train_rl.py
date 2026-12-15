@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import torch
@@ -7,7 +8,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 import unity_env
-from unity_env import UnityCarEnv
+from unity_env import UnityCarEnv, VALID_DR_LEVELS, VALID_DR_MODES
 from train_log import TrainingRecorder
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
@@ -49,7 +50,7 @@ class StopOnConsistentLapCallback(BaseCallback):
                     print("[Lap] Target reached. Stopping training.")
                     return False
 
-            elif event in ("crash", "timeout"):
+            elif event in ("crash", "off_track", "timeout"):
                 if self.consecutive_laps > 0:
                     print(f"[Lap] {event}: consecutive-lap count reset.")
                 self.consecutive_laps = 0
@@ -77,7 +78,7 @@ class EpisodeLogCallback(BaseCallback):
                 self.deviation_sum += float(info["deviation"])
                 self.deviation_steps += 1
 
-            episode = info.get("episode")  # Monitor ใส่ให้ตอนจบ episode: r = reward รวม, l = จำนวน step
+            episode = info.get("episode")
             if episode is not None:
                 mean_dev = self.deviation_sum / self.deviation_steps if self.deviation_steps else 0.0
                 self.recorder.record_episode(
@@ -95,152 +96,200 @@ class EpisodeLogCallback(BaseCallback):
         return True
 
 
-# 1. กำหนดโฟลเดอร์สำหรับเซฟ Model และ Tensorboard Logs
-PROJECT_DIR = os.path.abspath(os.path.join(SRC_DIR, ".."))
-models_dir = os.path.join(PROJECT_DIR, "models", "rl")
-log_dir = os.path.join(PROJECT_DIR, "logs", "rl")
-os.makedirs(models_dir, exist_ok=True)
-os.makedirs(log_dir, exist_ok=True)
-
-# ตรวจสอบอุปกรณ์ประมวลผล
-device = "cuda" if torch.cuda.is_available() else "cpu"
-print(f"[Hardware] Running on: {device.upper()}")
-if device == "cpu":
-    print("Recommend to use NVIDIA GPU for faster training")
-
-# 2. เชื่อมต่อ Unity
-#    - Monitor บันทึก Reward/Episode Length
-#    - VecNormalize ปรับสเกล reward (ไม่ normalize ภาพ)
-
-env = DummyVecEnv(
-    [lambda: Monitor(UnityCarEnv(), filename=os.path.join(log_dir, "monitor.csv"))]
-)
-env = VecNormalize(env, norm_obs=False, norm_reward=True)
-
-# 3. กำหนด Hyperparameters ของ PPO
-model = PPO(
-    policy="CnnPolicy",
-    env=env,
-    learning_rate=1e-4,
-    n_steps=2048,
-    batch_size=128,
-    n_epochs=5,
-    gamma=0.995,
-    gae_lambda=0.95,
-    ent_coef=0.005,
-    target_kl=0.03,
-    verbose=1,
-    tensorboard_log=log_dir,
-    device=device,
-    seed=42,
-)
-
-# บันทึกสถิติการเทรน (ทุก episode ลง CSV ทันที และสรุปเป็น Excel ตอนจบ)
-# RUN_NAME ใส่ในชื่อไฟล์ เช่น "run1" เว้นว่างได้
-RUN_NAME = ""
-recorder = TrainingRecorder(os.path.join(log_dir, "train_runs"), RUN_NAME)
-episode_log_callback = EpisodeLogCallback(recorder)
-
-# 4. บันทึก Checkpoint ทุกๆ 100,000 สเตป (พร้อมสถิติของ VecNormalize)
-checkpoint_callback = CheckpointCallback(
-    save_freq=100000,
-    save_path=models_dir,
-    name_prefix="ppo_car",
-    save_vecnormalize=True,
-)
-
-# หยุดเมื่อวิ่งครบสนามติดกัน 3 รอบ (ไม่ใช่แค่สำเร็จครั้งเดียวแบบฟลุค)
-lap_callback = StopOnConsistentLapCallback(
-    required_consecutive_laps=3,
-    save_path=os.path.join(models_dir, "ppo_car_lap_complete"),
-)
-
-# เพดานความปลอดภัย: ถ้ายังไม่ครบรอบภายในจำนวนนี้ ให้หยุดเพื่อตรวจ reward/สนาม
-MAX_TRAINING_TIMESTEPS = 1000000
-
-stop_reason = None   # ตั้งค่าตามสาเหตุที่จบ ถ้ายังเป็น None หลัง learn() แปลว่าจบเอง
-
-print("RL Training...")
-print("Ctrl+C to stop and save model")
-
-try:
-    model.learn(
-        total_timesteps=MAX_TRAINING_TIMESTEPS,
-        callback=[episode_log_callback, checkpoint_callback, lap_callback],
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Train PPO in Unity with Ablation Switch (dr_mode / dr_level) and isolated run folders."
     )
-except KeyboardInterrupt:
-    stop_reason = "Interrupted by user (Ctrl+C)"
-    print("\n[User Interrupted] Stopped...")
-except ConnectionRefusedError:
-    stop_reason = "Error: cannot connect to Unity"
-    print("\n[Connection Error] Can't connect to Unity")
-    print("Open Unity Editor and press Play button in the Scene before running the train command")
-except TimeoutError:
-    stop_reason = "Error: Unity did not respond (timeout)"
-    print("\n[Timeout] Unity did not respond within 10 seconds")
-    print("Check that Unity is still in Play mode and not paused or stuck")
-except ConnectionError as e:
-    stop_reason = f"Error: connection lost ({e})"
-    print(f"\n[Connection Error] {e}")
-except Exception as e:
-    stop_reason = f"Error: {e}"
-    print(f"\n [Error] {e}")
-finally:
-    model_paths = {}
+    parser.add_argument(
+        "--dr-mode",
+        default="none",
+        choices=VALID_DR_MODES,
+        help="โหมด Domain Randomization: none (Baseline E1), visual, dynamics, both (default: none)",
+    )
+    parser.add_argument(
+        "--dr-level",
+        default="medium",
+        choices=VALID_DR_LEVELS,
+        help="ช่วงความกว้างการสุ่ม DR: narrow, medium, wide (default: medium)",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
+    parser.add_argument("--timesteps", type=int, default=1000000, help="Max training timesteps (default: 1000000)")
+    parser.add_argument("--laps", type=int, default=3, help="Consecutive laps to stop early (default: 3)")
+    parser.add_argument("--port", type=int, default=9091, help="Unity TCP port (default: 9091)")
+    parser.add_argument(
+        "--run-name",
+        default="",
+        help="ชื่อโฟลเดอร์/รอบเทรน (ถ้าเว้นว่างจะตั้งอัตโนมัติ เช่น ppo_none_s42 หรือ ppo_both_medium_s42)",
+    )
+    return parser.parse_args()
 
-    if hasattr(model, "num_timesteps") and model.num_timesteps > 0:
-        final_path = os.path.join(models_dir, "ppo_car_final")
-        model.save(final_path)
-        env.save(os.path.join(models_dir, "ppo_car_final_vecnormalize.pkl"))
-        model_paths["Final model"] = final_path + ".zip"
-        print(f"[Done] Saved model ({model.num_timesteps} steps) at: {final_path}")
 
-    lap_model = os.path.join(models_dir, "ppo_car_lap_complete.zip")
-    if os.path.isfile(lap_model):
-        model_paths["Lap-complete model"] = lap_model
+def main():
+    args = parse_args()
 
-    # สรุปสาเหตุที่หยุดเทรน
-    if stop_reason is None:
-        if lap_callback.consecutive_laps >= lap_callback.required_consecutive_laps:
-            stop_reason = f"Target reached: {lap_callback.required_consecutive_laps} consecutive laps"
-        else:
-            stop_reason = f"Reached MAX_TRAINING_TIMESTEPS ({MAX_TRAINING_TIMESTEPS})"
+    # ตั้งชื่อรอบเทรนอัตโนมัติตามโหมด DR และ seed เพื่อไม่ให้เซฟทับโมเดลเดิม
+    if args.run_name:
+        run_tag = args.run_name
+    elif args.dr_mode == "none":
+        run_tag = f"ppo_none_s{args.seed}"
+    else:
+        run_tag = f"ppo_{args.dr_mode}_{args.dr_level}_s{args.seed}"
 
-    # ค่าตั้งที่เก็บลง Excel เพื่อให้ย้อนดูได้ว่าการเทรนรอบนี้ใช้ค่าอะไร
-    settings = {
-        "device": device,
-        "seed": getattr(model, "seed", None),
-        "learning_rate": getattr(model, "learning_rate", None),
-        "n_steps": getattr(model, "n_steps", None),
-        "batch_size": getattr(model, "batch_size", None),
-        "n_epochs": getattr(model, "n_epochs", None),
-        "gamma": getattr(model, "gamma", None),
-        "gae_lambda": getattr(model, "gae_lambda", None),
-        "ent_coef": getattr(model, "ent_coef", None),
-        "target_kl": getattr(model, "target_kl", None),
-        "MAX_TRAINING_TIMESTEPS": MAX_TRAINING_TIMESTEPS,
-        "frame stack": 1,
-        "required consecutive laps": lap_callback.required_consecutive_laps,
-    }
-    for name in (
-        "OBS_WIDTH", "OBS_HEIGHT", "MAX_EPISODE_STEPS", "THROTTLE", "REWARD_DRIVING",
-        "STEERING_PENALTY", "REWARD_CHECKPOINT", "REWARD_CRASH", "REWARD_LAP_COMPLETE",
-    ):
-        if hasattr(unity_env, name):
-            settings[f"unity_env.{name}"] = getattr(unity_env, name)
+    # 1. กำหนดโฟลเดอร์แยกตาม run_tag สำหรับเซฟ Model และ Logs
+    project_dir = os.path.abspath(os.path.join(SRC_DIR, ".."))
+    models_dir = os.path.join(project_dir, "models", "rl", run_tag)
+    log_dir = os.path.join(project_dir, "logs", "rl", run_tag)
+    os.makedirs(models_dir, exist_ok=True)
+    os.makedirs(log_dir, exist_ok=True)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"[Hardware] Running on: {device.upper()}")
+    if device == "cpu":
+        print("Recommend to use NVIDIA GPU for faster training")
+    print(f"[Config] run={run_tag} | dr_mode={args.dr_mode} | dr_level={args.dr_level} | seed={args.seed}")
+    print(f"[Paths]  models -> {models_dir}")
+    print(f"[Paths]  logs   -> {log_dir}")
+
+    # 2. เชื่อมต่อ Unity พร้อมสวิตช์ DR
+    env = DummyVecEnv(
+        [
+            lambda: Monitor(
+                UnityCarEnv(port=args.port, dr_mode=args.dr_mode, dr_level=args.dr_level),
+                filename=os.path.join(log_dir, "monitor.csv"),
+            )
+        ]
+    )
+    env = VecNormalize(env, norm_obs=False, norm_reward=True)
+
+    # 3. กำหนด Hyperparameters ของ PPO
+    model = PPO(
+        policy="CnnPolicy",
+        env=env,
+        learning_rate=1e-4,
+        n_steps=2048,
+        batch_size=128,
+        n_epochs=5,
+        gamma=0.995,
+        gae_lambda=0.95,
+        ent_coef=0.005,
+        target_kl=0.03,
+        verbose=1,
+        tensorboard_log=log_dir,
+        device=device,
+        seed=args.seed,
+    )
+
+    recorder = TrainingRecorder(os.path.join(log_dir, "train_runs"), run_tag)
+    episode_log_callback = EpisodeLogCallback(recorder)
+
+    checkpoint_callback = CheckpointCallback(
+        save_freq=100000,
+        save_path=models_dir,
+        name_prefix=run_tag,
+        save_vecnormalize=True,
+    )
+
+    lap_save_base = os.path.join(models_dir, f"{run_tag}_lap_complete")
+    lap_callback = StopOnConsistentLapCallback(
+        required_consecutive_laps=args.laps,
+        save_path=lap_save_base,
+    )
+
+    stop_reason = None
+    print("RL Training...")
+    print("Ctrl+C to stop and save model")
 
     try:
-        path = recorder.save_excel(
-            getattr(model, "num_timesteps", 0), stop_reason, settings, model_paths
+        model.learn(
+            total_timesteps=args.timesteps,
+            callback=[episode_log_callback, checkpoint_callback, lap_callback],
         )
-        print(
-            f"[Training] {getattr(model, 'num_timesteps', 0)} timesteps | "
-            f"{len(recorder.rows)} episodes | {stop_reason}"
-        )
-        if path:
-            print(f"[Excel] Saved: {os.path.abspath(path)}")
-    except Exception as exc:
-        recorder.close_csv()
-        print(f"[Excel] Could not save log: {exc} (episodes are in {recorder.csv_path})")
+    except KeyboardInterrupt:
+        stop_reason = "Interrupted by user (Ctrl+C)"
+        print("\n[User Interrupted] Stopped...")
+    except ConnectionRefusedError:
+        stop_reason = "Error: cannot connect to Unity"
+        print("\n[Connection Error] Can't connect to Unity")
+        print("Open Unity Editor and press Play button in the Scene before running the train command")
+    except TimeoutError:
+        stop_reason = "Error: Unity did not respond (timeout)"
+        print("\n[Timeout] Unity did not respond within 10 seconds")
+        print("Check that Unity is still in Play mode and not paused or stuck")
+    except ConnectionError as e:
+        stop_reason = f"Error: connection lost ({e})"
+        print(f"\n[Connection Error] {e}")
+    except Exception as e:
+        stop_reason = f"Error: {e}"
+        print(f"\n [Error] {e}")
+    finally:
+        model_paths = {}
 
-    env.close()
+        if hasattr(model, "num_timesteps") and model.num_timesteps > 0:
+            final_path = os.path.join(models_dir, f"{run_tag}_final")
+            model.save(final_path)
+            env.save(final_path + "_vecnormalize.pkl")
+            model_paths["Final model"] = final_path + ".zip"
+            print(f"[Done] Saved model ({model.num_timesteps} steps) at: {final_path}.zip")
+
+        lap_model = lap_save_base + ".zip"
+        if os.path.isfile(lap_model):
+            model_paths["Lap-complete model"] = lap_model
+
+        if stop_reason is None:
+            if lap_callback.consecutive_laps >= lap_callback.required_consecutive_laps:
+                stop_reason = f"Target reached: {lap_callback.required_consecutive_laps} consecutive laps"
+            else:
+                stop_reason = f"Reached MAX_TRAINING_TIMESTEPS ({args.timesteps})"
+
+        settings = {
+            "run_tag": run_tag,
+            "device": device,
+            "seed": getattr(model, "seed", None),
+            "learning_rate": getattr(model, "learning_rate", None),
+            "n_steps": getattr(model, "n_steps", None),
+            "batch_size": getattr(model, "batch_size", None),
+            "n_epochs": getattr(model, "n_epochs", None),
+            "gamma": getattr(model, "gamma", None),
+            "gae_lambda": getattr(model, "gae_lambda", None),
+            "ent_coef": getattr(model, "ent_coef", None),
+            "target_kl": getattr(model, "target_kl", None),
+            "MAX_TRAINING_TIMESTEPS": args.timesteps,
+            "action_space": f"Discrete({len(unity_env.ACTION_STEERING)}) {unity_env.ACTION_STEERING}",
+            "dr_mode": args.dr_mode,
+            "dr_level": args.dr_level if args.dr_mode != "none" else "none",
+            "frame stack": 1,
+            "required consecutive laps": lap_callback.required_consecutive_laps,
+        }
+        for name in (
+            "OBS_WIDTH", "OBS_HEIGHT", "MAX_EPISODE_STEPS", "THROTTLE", "REWARD_DRIVING",
+            "STEERING_PENALTY", "REWARD_CHECKPOINT", "REWARD_CRASH", "REWARD_LAP_COMPLETE",
+        ):
+            if hasattr(unity_env, name):
+                settings[f"unity_env.{name}"] = getattr(unity_env, name)
+
+        if args.dr_mode in ("visual", "both"):
+            for k, v in unity_env.VISUAL_DR_PRESETS[args.dr_level].items():
+                settings[f"visual_dr.{k}"] = str(v)
+        if args.dr_mode in ("dynamics", "both"):
+            for k, v in unity_env.DYNAMICS_DR_PRESETS[args.dr_level].items():
+                settings[f"dynamics_dr.{k}"] = str(v)
+
+        try:
+            path = recorder.save_excel(
+                getattr(model, "num_timesteps", 0), stop_reason, settings, model_paths
+            )
+            print(
+                f"[Training] {getattr(model, 'num_timesteps', 0)} timesteps | "
+                f"{len(recorder.rows)} episodes | {stop_reason}"
+            )
+            if path:
+                print(f"[Excel] Saved: {os.path.abspath(path)}")
+        except Exception as exc:
+            recorder.close_csv()
+            print(f"[Excel] Could not save log: {exc} (episodes are in {recorder.csv_path})")
+
+        env.close()
+
+
+if __name__ == "__main__":
+    main()

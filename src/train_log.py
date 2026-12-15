@@ -112,7 +112,7 @@ class TrainingRecorder:
 
                 if first_lap is None:
                     first_lap = row
-            elif row["event"] in ("crash", "timeout"):
+            elif row["event"] in ("crash", "off_track", "timeout"):
                 streak = 0
 
         return laps, best_streak, first_lap

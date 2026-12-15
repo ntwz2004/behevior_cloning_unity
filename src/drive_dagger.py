@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import time
@@ -25,15 +26,12 @@ from unity_manual_env import UnityManualCarEnv
 
 PROJECT_DIR = os.path.abspath(os.path.join(SRC_DIR, ".."))
 
-# โฟลเดอร์เก็บภาพ DAgger ของ Unity (แบนราบ label_timestamp.jpg เหมือนฝั่ง Pi)
-DAGGER_DIR = os.path.join(PROJECT_DIR, "datasets", "dagger_unity_3")
-MODEL_FILE = os.path.join(PROJECT_DIR, "models", "bc", "model_unity_da_2.pth")
-
-# โฟลเดอร์เก็บไฟล์ Excel: การรันแต่ละครั้งสร้างไฟล์ใหม่แยกกัน (เหมือนฝั่ง Pi)
-LOG_DIR = os.path.join(PROJECT_DIR, "logs", "dagger_unity")
-
-# ชื่อเรียก session นี้ (ใส่ในชื่อไฟล์) เช่น "round1" เว้นว่างได้
-SESSION_NAME = "r3"
+# ค่าเริ่มต้น (สามารถส่งผ่าน CLI ได้: --model, --out-dir, --session, --log-dir, --port)
+DEFAULT_DAGGER_DIR = os.path.join(PROJECT_DIR, "datasets", "dagger_unity_r1")
+DEFAULT_MODEL_FILE = os.path.join(PROJECT_DIR, "models", "bc", "M3_bc_unity", "M3_bc_unity_best.pth")
+DEFAULT_LOG_DIR = os.path.join(PROJECT_DIR, "logs", "dagger_unity")
+DEFAULT_SESSION_NAME = "r1"
+DEFAULT_PORT = 9092
 
 # 1 step ใน Unity = 0.1 s (fixedStepsPerAction=5 x 0.02 s) เท่ากับ car.CONTROL_PERIOD ฝั่ง Pi
 # เวลาทั้งหมดใน log (เวลารวม, เวลากดแทรก) นับเป็น "เวลาใน Unity" = จำนวน step x 0.1
@@ -113,21 +111,74 @@ def draw_view(observation, mode, saved_count, dataset_total, override_seconds, a
     cv2.waitKey(1)
 
 
+def _resolve_path(path_str):
+    if os.path.isabs(path_str):
+        return path_str
+    return os.path.abspath(os.path.join(PROJECT_DIR, path_str))
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Run HG-DAgger in Unity (CarAgentManual port 9092) with Excel override logging."
+    )
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL_FILE,
+        help="Path ของโมเดล .pth ตั้งต้น (default: models/bc/M3_bc_unity/M3_bc_unity_best.pth)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=DEFAULT_DAGGER_DIR,
+        help="โฟลเดอร์เก็บภาพ DAgger (default: datasets/dagger_unity_r1)",
+    )
+    parser.add_argument(
+        "--session",
+        default=DEFAULT_SESSION_NAME,
+        help="ชื่อ session สำหรับชื่อไฟล์ Excel เช่น r1, r2, r3 (default: r1)",
+    )
+    parser.add_argument(
+        "--log-dir",
+        default=DEFAULT_LOG_DIR,
+        help="โฟลเดอร์เก็บไฟล์ Excel log (default: logs/dagger_unity)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_PORT,
+        help="พอร์ต TCP ของ Unity CarAgentManual (default: 9092)",
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
+    model_file = _resolve_path(args.model)
+    dagger_dir = _resolve_path(args.out_dir)
+    log_dir = _resolve_path(args.log_dir)
+    session_name = args.session
+
+    if not os.path.isfile(model_file):
+        raise FileNotFoundError(f"Model file not found: {model_file}")
+
+    print(f"[DAgger] Model   : {model_file}")
+    print(f"[DAgger] Out dir : {dagger_dir}")
+    print(f"[DAgger] Session : {session_name} | Log dir: {log_dir} | Port: {args.port}")
+    print("[DAgger] Keys    : Up/Left/Right = override & save | Down = brake | R = reset | Q = quit")
+
     device = torch.device("cpu")
     model = NvidiaCNN().to(device)
-    model.load_state_dict(torch.load(MODEL_FILE, map_location=device))
+    model.load_state_dict(torch.load(model_file, map_location=device))
     model.eval()
     softmax = nn.Softmax(dim=1)
 
-    os.makedirs(DAGGER_DIR, exist_ok=True)
-    env = UnityManualCarEnv()
+    os.makedirs(dagger_dir, exist_ok=True)
+    env = UnityManualCarEnv(port=args.port)
     obs, _ = env.reset()
 
     keyboard.on_press(on_key_down)
 
     tracker = dagger_log.OverrideTracker()
-    dataset_at_start = sum(dagger_log.count_dataset_images(DAGGER_DIR).values())
+    dataset_at_start = sum(dagger_log.count_dataset_images(dagger_dir).values())
 
     saved_count = 0
     agree_count = 0
@@ -188,7 +239,7 @@ def main():
 
                     if should_save:
                         timestamp = int(time.time() * 1000)
-                        path = os.path.join(DAGGER_DIR, f"{human_label}_{timestamp}.jpg")
+                        path = os.path.join(dagger_dir, f"{human_label}_{timestamp}.jpg")
 
                         if cv2.imwrite(path, to_bgr(observation)):
                             agreed = human_label == ai_label
@@ -250,7 +301,7 @@ def main():
 
         override_seconds = sum(segment["duration"] for segment in tracker.segments)
         override_pct = override_seconds / total_seconds * 100.0 if total_seconds > 0 else 0.0
-        dataset_total = sum(dagger_log.count_dataset_images(DAGGER_DIR).values())
+        dataset_total = sum(dagger_log.count_dataset_images(dagger_dir).values())
 
         print(
             f"\n[DAgger] Session {total_seconds:.0f}s (Unity time) | "
@@ -263,9 +314,9 @@ def main():
 
         try:
             path = dagger_log.save_excel(
-                LOG_DIR,
-                SESSION_NAME,
-                DAGGER_DIR,
+                log_dir,
+                session_name,
+                dagger_dir,
                 session_start_dt,
                 session_end_dt,
                 total_seconds,
@@ -275,7 +326,7 @@ def main():
                 None,
                 {
                     "environment": "Unity",
-                    "model": MODEL_FILE,
+                    "model": model_file,
                     "throttle": THROTTLE,
                     "control_period": CONTROL_PERIOD,
                     "save_min_interval": SAVE_MIN_INTERVAL,

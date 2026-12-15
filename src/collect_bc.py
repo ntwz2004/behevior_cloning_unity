@@ -14,7 +14,7 @@ from unity_manual_env import UnityManualCarEnv
 # โฟลเดอร์แบนราบเหมือนฝั่ง Pi (dataset_bc): ชื่อไฟล์คือ label  เช่น left_1786428593300.jpg
 # ใส่ชื่อ train_bc.py ได้เลย (อ่าน label จากชื่อไฟล์) ไม่ต้องใช้ data.csv
 PROJECT_DIR = os.path.abspath(os.path.join(SRC_DIR, ".."))
-DATASET_DIR = os.path.join(PROJECT_DIR, "datasets", "forward_obstacle")
+DATASET_DIR = os.path.join(PROJECT_DIR, "datasets","forward_normal")
 
 #**
 # forward_normal/ (เก็บภาพสนามปกติ ทิศไป)

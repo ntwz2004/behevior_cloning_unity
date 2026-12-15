@@ -100,9 +100,10 @@ class DiscretePolicy:
 
 
 class RLPolicy:
-    """PPO (ใช้ภาพเฟรมเดียว)"""
+    """PPO (ใช้ภาพเฟรมเดียว รองรับทั้ง Discrete 3 ค่า และ Continuous เดิม)"""
 
     def __init__(self, model_file):
+        from gymnasium import spaces
         from stable_baselines3 import PPO
 
         try:
@@ -118,13 +119,17 @@ class RLPolicy:
                     "clip_range": lambda _: 0.0,
                 },
             )
+        self.is_discrete = isinstance(self.model.action_space, spaces.Discrete)
 
     def reset(self):
         pass
 
     def act(self, observation):
         action, _ = self.model.predict(observation, deterministic=True)
-        return float(np.clip(np.asarray(action).reshape(-1)[0], -1.0, 1.0))
+        value = np.asarray(action).reshape(-1)[0]
+        if self.is_discrete:
+            return CLASS_STEERING[int(value)]
+        return float(np.clip(value, -1.0, 1.0))
 
 
 def main():

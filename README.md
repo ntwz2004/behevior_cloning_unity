@@ -4,7 +4,7 @@
 
 - **Behavior Cloning (BC)** — เรียนรู้เลียนแบบการขับจากชุดภาพที่มนุษย์เก็บด้วยโมเดล `NvidiaCNN` (PyTorch)
 - **DAgger (Dataset Aggregation)** — ให้โมเดล BC ขับและให้มนุษย์กดแทรกแก้ไขพร้อมบันทึกภาพและสถิติลง Excel
-- **Reinforcement Learning (PPO)** — เทรนเอเจนต์ด้วย PPO (`stable-baselines3`) พร้อมบันทึก TensorBoard, CSV และ Excel
+- **Reinforcement Learning (PPO)** — เทรนเอเจนต์ด้วย PPO (`stable-baselines3`) แบบ Quantized Discrete 3 ค่า (`forward`, `left`, `right`) ตรงกับ BC/DAgger พร้อม Visual Domain Randomization และบันทึก TensorBoard, CSV, Excel
 
 ---
 
@@ -23,7 +23,7 @@ behavior_clonning/
 │   ├── drive_rl.py            # ทดสอบขับด้วยโมเดล PPO (พอร์ต 9091)
 │   ├── drive.py               # สคริปต์กลางสำหรับให้โมเดล BC / DAgger / RL ขับใน Unity (พอร์ต 9092)
 │   ├── model.py               # สถาปัตยกรรม NvidiaCNN (3 คลาส: forward, left, right)
-│   ├── unity_env.py           # Gymnasium Environment สำหรับ RL (TCP พอร์ต 9091)
+│   ├── unity_env.py           # Gymnasium Environment สำหรับ RL (Discrete 3 ค่า + Domain Randomization, พอร์ต 9091)
 │   ├── unity_manual_env.py    # Environment สำหรับเก็บข้อมูล / DAgger / ทดสอบขับ (TCP พอร์ต 9092)
 │   ├── train_datasets/
 │   │   ├── dataset.py         # โหลดภาพ, ทำ Horizontal Flip และบาลานซ์คลาส
@@ -86,10 +86,17 @@ python src/collect_bc.py
 
 - ปุ่มควบคุม: `↑` เดินหน้า | `←` เลี้ยวซ้าย | `→` เลี้ยวขวา | `R` รีเซ็ตรถ | `Q` ออก
 
-**เทรนโมเดล NvidiaCNN** (เซฟโมเดลไว้ที่ `models/bc/`):
+**เทรนโมเดล NvidiaCNN** (เซฟแยกโฟลเดอร์ที่ `models/bc/<run_tag>/` พร้อม Excel log ที่ `logs/bc/<run_tag>/` และแบ่ง Train/Val ตาม episode ป้องกัน Data Leakage):
 
 ```powershell
-python src/train_bc.py
+# Baseline ไม่ใช้ DR
+python src/train_bc.py --data-dirs datasets/forward_normal datasets/reverse_normal datasets/forward_obstacle --dr-level none --seed 42
+
+# B1: เปิด Visual Domain Randomization (narrow | medium | wide)
+python src/train_bc.py --data-dirs datasets/forward_obstacle --dr-level medium --seed 42
+
+# B2: Fine-tune จากโมเดล Unity ด้วยข้อมูลรถจริงแบบคุมงบเฟรม (300 / 600 / 900)
+python src/train_bc.py --data-dirs datasets/real_dagger --init-model models/bc/bc_nodr_s42/bc_nodr_s42_best.pth --max-samples 300 --seed 42
 ```
 
 *(หรือใช้ `python src/train_datasets/train.py` สำหรับเทรนจากชุดข้อมูล `datasets/dataset_5/`)*
@@ -111,19 +118,23 @@ python src/drive_dagger.py
 
 ### 3. Reinforcement Learning (PPO)
 
-**เริ่มเทรนใหม่** (เซฟโมเดลและ checkpoint ที่ `models/rl/` และ log ที่ `logs/rl/`):
+**เริ่มเทรนใหม่** (แยกโฟลเดอร์เซฟอัตโนมัติตามโหมด DR และ seed เพื่อไม่ให้เซฟทับกันที่ `models/rl/<run_tag>/` และ `logs/rl/<run_tag>/`):
 
 ```powershell
-python src/train_rl.py
+# Baseline ไม่ใช้ DR (สำหรับ E1 / M5)
+python src/train_rl.py --dr-mode none --seed 42
+
+# Ablation B1: สุ่มภาพอย่างเดียว / สุ่มพลวัตอย่างเดียว / สุ่มทั้งคู่ (ระดับ: narrow | medium | wide)
+python src/train_rl.py --dr-mode visual --dr-level medium --seed 42
+python src/train_rl.py --dr-mode dynamics --dr-level medium --seed 42
+python src/train_rl.py --dr-mode both --dr-level medium --seed 42
 ```
 
-**เทรนต่อจากโมเดลเดิม** (โหลดโมเดลและไฟล์ `_vecnormalize.pkl` จาก `models/rl/` และเซฟที่ `models/rl/resumed/`):
+**เทรนต่อจากโมเดลเดิม:**
 
 ```powershell
-python src/resume_train_rl.py
+python src/resume_train_rl.py --model models/rl/ppo_none_s42/ppo_none_s42_final.zip --dr-mode none
 ```
-
-*(แก้ไข `LOAD_MODEL_PATH` และ `LOAD_VECNORM_PATH` ใน `src/resume_train_rl.py` ให้ตรงกับไฟล์ที่มี)*
 
 **ดูกราฟการเทรนด้วย TensorBoard:**
 
@@ -131,10 +142,10 @@ python src/resume_train_rl.py
 tensorboard --logdir logs/rl
 ```
 
-**ทดสอบขับด้วยโมเดล RL (พอร์ต 9091):**
+**ทดสอบขับด้วยโมเดล RL (พอร์ต 9091, ปิด DR อัตโนมัติ):**
 
 ```powershell
-python src/drive_rl.py
+python src/drive_rl.py --model models/rl/ppo_none_s42/ppo_none_s42_lap_complete.zip
 ```
 
 ---
@@ -151,3 +162,26 @@ python src/drive.py --type rl --model models/rl/ppo_car_lap_complete.zip
 ```
 
 - ปุ่มควบคุม: `R` รีเซ็ตรถ | `Q` ออก
+
+---
+
+### 5. ชุดสคริปต์ประเมินผลและวิเคราะห์ Sim-to-Real (A1–A4 และสถิติ)
+
+```powershell
+# A1: ทดสอบอัตโนมัติใน Unity 30 รอบ/เงื่อนไข (รองรับทั้ง bc/dagger/rl + --append-excel)
+python src/eval_unity.py --type rl --model models/rl/ppo_none_s42/ppo_none_s42_lap_complete.zip --model-id M5 --condition S1F --episodes 30 --append-excel
+
+# A2: ประเมิน Open-loop MAE & 3-Class Accuracy บนชุดภาพจริงจาก log ผู้สอน
+python src/eval_open_loop.py --type bc --model models/bc/bc_nodr_s42/bc_nodr_s42_best.pth --data-dir datasets/real_s1f
+
+# A3: วิเคราะห์ช่องว่างด้านภาพ (Feature PCA + t-SNE + RBF-MMD + Grad-CAM)
+python src/analyze_visual_gap.py --type bc --model models/bc/bc_nodr_s42/bc_nodr_s42_best.pth --sim-dir datasets/forward_normal --real-dir datasets/real_s1f
+
+# A4: ทดสอบลำดับคำสั่ง steering แบบ Open-loop + วัด Latency ใน Unity (ชุดคำสั่งเดียวกับ raspi_updates/benchmark_a4_pi.py)
+python src/eval_dynamics_unity.py --reps 5
+
+# วิเคราะห์สถิติทั้งหมดจาก Excel แผนการทดลอง (Wilson 95% CI, Fisher+Holm, Mann-Whitney U, Bootstrap Gap CI)
+python src/analyze_stats.py --excel docs/sim_to_real_experiment_plan.xlsx
+```
+
+> **ชุดไฟล์ฝั่ง Raspberry Pi:** อยู่ในโฟลเดอร์ `raspi_updates/` (`car_config.py`, `benchmark_a4_pi.py`, `eval_pi.py`, `README_RASPI_PATCH.md`) พร้อมก๊อปไปวางใน `behevior_cloning_raspi/src/` ได้ทันที

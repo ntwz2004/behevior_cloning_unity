@@ -1,5 +1,7 @@
 import os
+import random
 import sys
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.optim as optim
@@ -13,6 +15,15 @@ from model import NvidiaCNN
 
 PROJECT_DIR = os.path.abspath(os.path.join(SRC_DIR, ".."))
 
+
+def set_seed(seed=42):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 def train_model():
     DATA_DIR = os.path.join(PROJECT_DIR, "datasets", "dataset_5")
     BC_MODELS_DIR = os.path.join(PROJECT_DIR, "models", "bc")
@@ -20,8 +31,11 @@ def train_model():
     OUTPUT_NAME = os.path.join(BC_MODELS_DIR, "nvidia_model_obstecle_5_2.pth")
     BATCH_SIZE = 32
     EPOCHS = 30
-    LEARNING_RATE = 0.0001       
-    
+    LEARNING_RATE = 0.0001
+    SEED = 42
+
+    set_seed(SEED)
+
     # เลือกอุปกรณ์ประมวลผล
     if torch.cuda.is_available():
         device = torch.device('cuda')
@@ -29,15 +43,16 @@ def train_model():
         device = torch.device('mps')
     else:
         device = torch.device('cpu')
-        
-    print(f"Using device: {device}")
-    
-    # โหลด Dataset (ระบุขนาดภาพ 120x100 ตรงตาม NvidiaCNN)
+
+    print(f"Using device: {device} | seed={SEED}")
+
+    # โหลด Dataset (แบ่ง Train/Val ตาม episode ก่อน flip และ balance เพื่อป้องกัน Data Leakage)
     train_loader, val_loader = get_data_loaders(
-        DATA_DIR, 
-        img_width=120, 
-        img_height=100, 
-        batch_size=BATCH_SIZE
+        DATA_DIR,
+        img_width=120,
+        img_height=100,
+        batch_size=BATCH_SIZE,
+        seed=SEED,
     )
     
     # สร้างโมเดล, Loss function และ Optimizer
